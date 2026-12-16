@@ -202,12 +202,38 @@ function parse(msg){
 }
 
 /* ---------- connessione ---------- */
+/* La connessione si giudica dall'ultimo contatto riuscito con ntfy, non da un singolo errore:
+   su iPhone, riaprendo l'app, la prima richiesta fallisce spesso mentre la rete si riattiva. */
+let lastOk = 0;            // ultimo contatto riuscito (ms)
+let lastPoll = 0;          // ultimo controllo periodico avviato (ms)
+let attemptAt = 0;         // inizio dell'ultimo tentativo di connessione (ms)
+let sseOpen = false;       // canale in tempo reale aperto
+let retryTimer = null, retryDelay = 2000, pollRetry = null;
+const GRACE = 15000;       // prima di dire "non connesso" aspetto 15 s
+const SSE_STALE = 120000;  // ntfy manda un segnale ogni ~45 s: dopo 2 min senza nulla il canale è morto
+const POLL_OK = 75000;     // un controllo riuscito vale per 75 s
+
+function markOk(){ lastOk = Date.now(); updateConn(); }
+
+function updateConn(){
+  const now = Date.now(), age = now - lastOk;
+  let c;
+  if (navigator.onLine === false) c = "off";
+  else if (sseOpen && age < SSE_STALE) c = "on";
+  else if (age < POLL_OK) c = "poll";
+  else if (now - attemptAt < GRACE) c = "connecting";
+  else c = "off";
+  if (c !== conn) setConn(c);
+}
+
 function setConn(c){
   conn = c;
   const el = $("conn");
-  el.dataset.c = c;
+  el.dataset.c = c === "poll" ? "on" : c;
   if (c === "on") {
     el.innerHTML = '<span class="dot"></span><span>Connesso, aggiornamento in tempo reale</span>';
+  } else if (c === "poll") {
+    el.innerHTML = '<span class="dot"></span><span>Connesso, aggiornamento ogni 30 secondi</span>';
   } else if (c === "connecting") {
     el.innerHTML = '<span class="dot"></span><span>Connessione in corso…</span>';
   } else {
@@ -221,18 +247,39 @@ function setConn(c){
 
 function listen(){
   if (es) es.close();
-  setConn("connecting");
-  clearTimeout(connTimer);
-  connTimer = setTimeout(() => { if (conn === "connecting") setConn("off"); }, 8000);
-  es = new EventSource(`${SERVER}/${TOPIC}/sse`);
-  es.onopen = () => { clearTimeout(connTimer); setConn(navigator.onLine === false ? "off" : "on"); };
-  es.onerror = () => { if (es.readyState !== EventSource.OPEN) setConn("off"); };
-  es.onmessage = e => {
+  clearTimeout(retryTimer);
+  sseOpen = false; attemptAt = Date.now(); updateConn();
+  const src = new EventSource(`${SERVER}/${TOPIC}/sse`);
+  es = src;
+  src.onopen = () => { if (es !== src) return; sseOpen = true; retryDelay = 2000; markOk(); };
+  src.addEventListener("open", () => { if (es === src) markOk(); });        // evento di benvenuto di ntfy
+  src.addEventListener("keepalive", () => { if (es === src) markOk(); });   // segnale periodico di ntfy
+  src.onmessage = e => {
+    if (es !== src) return;
+    markOk();
     try { const p = parse(JSON.parse(e.data)); if (p && p.t >= state.t) { state = p; render(); } } catch(err) {}
+  };
+  src.onerror = () => {
+    if (es !== src) return;
+    sseOpen = false; updateConn();
+    // il browser di solito si ricollega da solo; se ha rinunciato, riprovo io con attese crescenti
+    if (src.readyState === EventSource.CLOSED) {
+      retryTimer = setTimeout(listen, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 30000);
+    }
   };
 }
 
-function reconnect(){ poll(); listen(); }
+function reconnect(){ attemptAt = Date.now(); poll(); listen(); }
+
+// controllo ogni 10 s: aggiorna l'indicatore, rileva il canale "morto" e fa da rete di sicurezza
+setInterval(() => {
+  if (document.hidden) return;
+  const now = Date.now();
+  if (sseOpen && now - lastOk > SSE_STALE) { listen(); poll(); return; }
+  if (!sseOpen && now - lastPoll > 30000) poll();
+  updateConn();
+}, 10000);
 
 /* ---------- promemoria ---------- */
 const APP_URL = location.origin + location.pathname;
@@ -367,19 +414,26 @@ async function change(next){
     const ok = await updateReminders(next, by, prev);
     toast(ok ? "Stato aggiornato e notifica inviata" : "Stato aggiornato, ma i promemoria potrebbero non essere corretti");
   } catch(e) {
-    setConn("off");
+    updateConn();
     toast("Invio non riuscito: lo stato NON è cambiato. Riprova.");
   } finally { busy = false; render(); }
 }
 
 async function poll(){
+  lastPoll = Date.now();
+  clearTimeout(pollRetry);
   try {
     const r = await fetch(`${SERVER}/${TOPIC}/json?poll=1&since=12h`, { cache: "no-store" });
     if (!r.ok) throw new Error(r.status);
     const lines = (await r.text()).trim().split("\n").filter(Boolean);
     for (const l of lines) { const p = parse(JSON.parse(l)); if (p && p.t >= state.t) state = p; }
     if (!lines.length) state = { s: "unk", by: "", t: 0 };
-  } catch(e) { setConn("off"); }
+    markOk();
+  } catch(e) {
+    // un errore isolato non basta per dire "non connesso": riprovo tra 4 s
+    updateConn();
+    if (!document.hidden) pollRetry = setTimeout(poll, 4000);
+  }
   render();
 }
 
@@ -387,9 +441,14 @@ let tt;
 function toast(t){ const el = $("toast"); el.textContent = t; el.classList.add("show"); clearTimeout(tt); tt = setTimeout(() => el.classList.remove("show"), 3000); }
 
 $("refresh").onclick = reconnect;
-window.addEventListener("offline", () => setConn("off"));
+window.addEventListener("offline", updateConn);
 window.addEventListener("online", reconnect);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) reconnect(); });
+// tornando sull'app: se il canale è recente lo tengo, altrimenti (tipico dopo lo standby di iPhone) lo riapro
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (sseOpen && Date.now() - lastOk < 30000) poll(); else reconnect();
+});
+window.addEventListener("pageshow", e => { if (e.persisted) reconnect(); });
 setInterval(render, 30000);
 render(); poll().then(handleLink); listen();
 </script>
