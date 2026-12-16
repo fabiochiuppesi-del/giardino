@@ -83,6 +83,8 @@ details summary{cursor:pointer;padding:6px 0}
 label{display:grid;gap:4px;font-size:.9rem}
 input{font:inherit;padding:12px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--ink)}
 .link{background:none;color:var(--soft);text-decoration:underline;padding:0;font-size:.95rem;justify-self:start}
+.diag{font-size:.8rem;background:var(--card);border:2px solid var(--line);border-radius:12px;padding:10px 12px}
+.diag pre{margin:6px 0 0;white-space:pre-wrap;font:inherit;font-size:.8rem;line-height:1.45}
 .toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom,0px));transform:translate(-50%,140px);
   background:var(--ink);color:var(--bg);padding:12px 18px;border-radius:14px;transition:transform .3s ease;max-width:90%}
 .toast.show{transform:translate(-50%,0)}
@@ -148,6 +150,7 @@ input{font:inherit;padding:12px;border-radius:12px;border:2px solid var(--line);
           <input id="name" autocomplete="given-name" placeholder="Es. Fabio">
         </label>
         <button class="link" id="refresh" type="button">Aggiorna lo stato adesso</button>
+        <div class="diag"><strong>Diagnosi connessione</strong><pre id="diag">…</pre></div>
       </div>
     </details>
   </footer>
@@ -204,6 +207,21 @@ function parse(msg){
 /* ---------- connessione ---------- */
 /* La connessione si giudica dall'ultimo contatto riuscito con ntfy, non da un singolo errore:
    su iPhone, riaprendo l'app, la prima richiesta fallisce spesso mentre la rete si riattiva. */
+const VERSION = "16 dic, diagnosi";
+const diag = { pollOk: 0, pollFail: 0, pollErr: "", pollAt: 0, sseOpen: 0, sseErr: 0, sseMsg: 0, sseAt: 0, sseLast: "" };
+function hhmmss(ms){ return ms ? new Date(ms).toLocaleTimeString("it-IT") : "mai"; }
+function showDiag(){
+  const el = document.getElementById("diag"); if (!el) return;
+  const rs = es ? ["in apertura", "aperto", "chiuso"][es.readyState] : "assente";
+  el.textContent =
+    `Versione pagina: ${VERSION}\n` +
+    `Modalità: ${navigator.standalone ? "app dalla Home" : "browser"} · online: ${navigator.onLine}\n` +
+    `Controlli: ${diag.pollOk} riusciti, ${diag.pollFail} falliti · ultimo riuscito ${hhmmss(diag.pollAt)}\n` +
+    `Ultimo errore controllo: ${diag.pollErr || "nessuno"}\n` +
+    `Tempo reale: ${rs} · aperture ${diag.sseOpen} · errori ${diag.sseErr} · messaggi ${diag.sseMsg}\n` +
+    `Ultimo segnale tempo reale: ${hhmmss(diag.sseAt)} ${diag.sseLast}\n` +
+    `Indicatore: ${conn}`;
+}
 let lastOk = 0;            // ultimo contatto riuscito (ms)
 let lastPoll = 0;          // ultimo controllo periodico avviato (ms)
 let attemptAt = 0;         // inizio dell'ultimo tentativo di connessione (ms)
@@ -224,6 +242,7 @@ function updateConn(){
   else if (now - attemptAt < GRACE) c = "connecting";
   else c = "off";
   if (c !== conn) setConn(c);
+  showDiag();
 }
 
 function setConn(c){
@@ -251,16 +270,18 @@ function listen(){
   sseOpen = false; attemptAt = Date.now(); updateConn();
   const src = new EventSource(`${SERVER}/${TOPIC}/sse`);
   es = src;
-  src.onopen = () => { if (es !== src) return; sseOpen = true; retryDelay = 2000; markOk(); };
-  src.addEventListener("open", () => { if (es === src) markOk(); });        // evento di benvenuto di ntfy
-  src.addEventListener("keepalive", () => { if (es === src) markOk(); });   // segnale periodico di ntfy
+  src.onopen = () => { if (es !== src) return; sseOpen = true; retryDelay = 2000; diag.sseOpen++; diag.sseAt = Date.now(); diag.sseLast = "(apertura)"; markOk(); };
+  src.addEventListener("open", () => { if (es !== src) return; diag.sseAt = Date.now(); diag.sseLast = "(benvenuto)"; markOk(); });
+  src.addEventListener("keepalive", () => { if (es !== src) return; diag.sseAt = Date.now(); diag.sseLast = "(keepalive)"; markOk(); });
   src.onmessage = e => {
     if (es !== src) return;
+    diag.sseMsg++; diag.sseAt = Date.now(); diag.sseLast = "(messaggio)";
     markOk();
     try { const p = parse(JSON.parse(e.data)); if (p && p.t >= state.t) { state = p; render(); } } catch(err) {}
   };
   src.onerror = () => {
     if (es !== src) return;
+    diag.sseErr++;
     sseOpen = false; updateConn();
     // il browser di solito si ricollega da solo; se ha rinunciato, riprovo io con attese crescenti
     if (src.readyState === EventSource.CLOSED) {
@@ -424,12 +445,14 @@ async function poll(){
   clearTimeout(pollRetry);
   try {
     const r = await fetch(`${SERVER}/${TOPIC}/json?poll=1&since=12h`, { cache: "no-store" });
-    if (!r.ok) throw new Error(r.status);
+    if (!r.ok) throw new Error("risposta HTTP " + r.status);
     const lines = (await r.text()).trim().split("\n").filter(Boolean);
     for (const l of lines) { const p = parse(JSON.parse(l)); if (p && p.t >= state.t) state = p; }
     if (!lines.length) state = { s: "unk", by: "", t: 0 };
+    diag.pollOk++; diag.pollAt = Date.now();
     markOk();
   } catch(e) {
+    diag.pollFail++; diag.pollErr = `${hhmmss(Date.now())} ${e && e.name ? e.name + ": " : ""}${e && e.message ? e.message : e}`;
     // un errore isolato non basta per dire "non connesso": riprovo tra 4 s
     updateConn();
     if (!document.hidden) pollRetry = setTimeout(poll, 4000);
